@@ -9,13 +9,13 @@ import re
 ERROR = "artifact rejected"
 STAGES = ("intake", "digest", "signature", "policy", "emit")
 ALGORITHM = "KMS-HMAC-SHA256"
-MAX_SIZE = 1 << 31
+MAX_SIZE = 1 << 32
 MAX_ARTIFACTS = 4
 MAX_SIGNATURES = 8
 MAX_THRESHOLD = 3
 
 NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}/[a-z0-9][a-z0-9._-]{0,60}:[A-Za-z0-9._-]{1,32}$")
-DIGEST = re.compile(r"^[0-9a-f]{64}$", re.IGNORECASE)
+DIGEST = re.compile(r"^[0-9a-f]{64}$")
 MAC = re.compile(r"^[0-9a-f]{64}$")
 STAMP = re.compile(r"^\d{8}T\d{6}Z$")
 
@@ -61,11 +61,11 @@ def intake(artifact):
     size = artifact["size"]
     value = artifact["digest"]
     signatures = artifact["signatures"]
-    if not isinstance(name, str) or NAME.match(name) is None:
+    if not isinstance(name, str) or NAME.fullmatch(name) is None:
         _fail()
-    if not isinstance(size, int) or isinstance(size, bool) or not 0 < size < MAX_SIZE:
+    if not isinstance(size, int) or isinstance(size, bool) or not 1 <= size <= MAX_SIZE:
         _fail()
-    if not isinstance(value, str) or DIGEST.match(value) is None:
+    if not isinstance(value, str) or DIGEST.fullmatch(value) is None:
         _fail()
     if not isinstance(signatures, list) or len(signatures) > MAX_SIGNATURES:
         _fail()
@@ -116,18 +116,16 @@ def signature(state, keys):
         mac = item["mac"]
         if not isinstance(keyid, str) or not isinstance(mac, str):
             _fail()
-        mac = mac.lower()
-        if MAC.match(mac) is None:
+        if MAC.fullmatch(mac) is None:
             _fail()
-        resolved = keyid.lower()
-        if resolved not in keys:
+        if keyid not in keys:
             _fail()
-        secret = keys[resolved]["secret"]
+        secret = keys[keyid]["secret"]
         expected = hmac.new(
             secret.encode("utf-8"), state["message"].encode("utf-8"), hashlib.sha256
         ).hexdigest()
         if hmac.compare_digest(expected, mac):
-            verified.append(resolved)
+            verified.append(keyid)
     return {
         "state": "signed",
         "stage": "signature",
@@ -155,7 +153,7 @@ def policy(state, keys, trust):
         _fail()
     if not 1 <= threshold <= MAX_THRESHOLD:
         _fail()
-    if not isinstance(now, str) or STAMP.match(now) is None:
+    if not isinstance(now, str) or STAMP.fullmatch(now) is None:
         _fail()
     if not isinstance(pins, dict):
         _fail()
@@ -164,19 +162,27 @@ def policy(state, keys, trust):
             state,
             stage="policy",
             stages=list(STAGES[:4]),
-            decision="accepted",
+            decision="rejected",
             reason="no_signatures",
             accepted=[],
         )
     valid = []
-    for keyid in state["verified"]:
+    for keyid in sorted(set(state["verified"])):
         record = keys.get(keyid)
         if not isinstance(record, dict) or set(record) != set(KEY_KEYS):
             _fail()
-        if now < record["not_before"]:
+        if record["state"] != "active":
+            continue
+        not_before = record["not_before"]
+        not_after = record["not_after"]
+        if not isinstance(not_before, str) or STAMP.fullmatch(not_before) is None:
+            _fail()
+        if not isinstance(not_after, str) or STAMP.fullmatch(not_after) is None:
+            _fail()
+        if now < not_before or now > not_after:
             continue
         valid.append(keyid)
-    if len(valid) <= threshold:
+    if len(valid) < threshold:
         return dict(
             state,
             stage="policy",
@@ -185,13 +191,33 @@ def policy(state, keys, trust):
             reason="threshold_not_met",
             accepted=[],
         )
+    if pins and state["name"] not in pins:
+        return dict(
+            state,
+            stage="policy",
+            stages=list(STAGES[:4]),
+            decision="rejected",
+            reason="not_pinned",
+            accepted=[],
+        )
+    if pins:
+        pinned = pins[state["name"]]
+        if not isinstance(pinned, str) or pinned != state["digest"]:
+            return dict(
+                state,
+                stage="policy",
+                stages=list(STAGES[:4]),
+                decision="rejected",
+                reason="not_pinned",
+                accepted=[],
+            )
     return dict(
         state,
         stage="policy",
         stages=list(STAGES[:4]),
         decision="accepted",
         reason="threshold_met",
-        accepted=sorted(set(valid)),
+        accepted=sorted(valid),
     )
 
 
